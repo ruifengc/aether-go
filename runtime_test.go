@@ -290,3 +290,37 @@ func TestCancellationAndCloseJoinModel(t *testing.T) {
 		t.Fatalf("submit after close: %v", err)
 	}
 }
+
+func TestToolDeadlineReleasesWaitBeforeHandlerSettles(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	limits := aether.DefaultLimits()
+	limits.ToolTimeout = 30 * time.Millisecond
+	m := modelFunc(func(_ context.Context, snapshot aether.Snapshot, _ []aether.ToolDefinition) (aether.Decision, error) {
+		if len(snapshot.Completed) == 0 {
+			return aether.Decision{Calls: []aether.Call{{Name: "slow"}}}, nil
+		}
+		if snapshot.Completed[0].Status != "error" {
+			return aether.Decision{}, errors.New("expected deadline to become a tool error")
+		}
+		return aether.Decision{Content: "handled timeout"}, nil
+	})
+	a := agent(t, m, aether.Options{Limits: &limits, Tools: []aether.Tool{{
+		ToolDefinition: aether.ToolDefinition{Name: "slow"},
+		Handler: func(context.Context, map[string]any) (any, error) {
+			started <- struct{}{}
+			<-release
+			return "late", nil
+		},
+	}}})
+	defer close(release)
+	r := submit(t, a, aether.Input{Content: "start"})
+	receive(t, started)
+	view := wait(t, a, r.RunID)
+	if view.State != aether.Succeeded || view.Output != "handled timeout" {
+		t.Fatalf("timeout result: %+v", view)
+	}
+	if err := a.Forget(r.ConversationID); err == nil {
+		t.Fatal("forgot a run whose tool handler is still active")
+	}
+}

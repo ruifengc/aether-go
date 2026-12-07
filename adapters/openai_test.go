@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -36,7 +39,8 @@ func TestCompletionAndSummarize(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"hello"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`)
 	}))
 	defer server.Close()
-	m, err := NewOpenAI(OpenAISettings{APIKey: "test-value", BaseURL: server.URL + "/v1", Model: "fixture", Provider: "tencent"})
+	record := filepath.Join(t.TempDir(), "model.jsonl")
+	m, err := NewOpenAI(OpenAISettings{APIKey: "test-value", BaseURL: server.URL + "/v1", Model: "fixture", Provider: "tencent", RecordPath: record})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +52,10 @@ func TestCompletionAndSummarize(t *testing.T) {
 	sum, err := m.Summarize(context.Background(), "old", "new", 100)
 	if err != nil || sum.Content != "hello" {
 		t.Fatalf("summary: %+v, %v", sum, err)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil || strings.Count(string(data), "\n") != 2 || strings.Contains(string(data), "test-value") || strings.Contains(string(data), server.URL) {
+		t.Fatal("record should hold two requests without credentials or endpoint")
 	}
 }
 

@@ -46,24 +46,19 @@ func readStream(reader io.Reader) (completion, error) {
 					return invalid()
 				}
 				content := text.String()
-				toolCalls := make([]struct{ Function functionCall }, 0, len(calls))
+				toolCalls := make([]toolCall, 0, len(calls))
 				for i := 0; i < len(calls); i++ {
 					call := calls[i]
 					if call == nil {
 						return invalid()
 					}
 					encoded, _ := json.Marshal(call.args.String())
-					toolCalls = append(toolCalls, struct{ Function functionCall }{functionCall{call.name.String(), encoded}})
+					toolCalls = append(toolCalls, toolCall{Function: functionCall{Name: call.name.String(), Arguments: encoded}})
 				}
-				result.Choices = append(result.Choices, struct {
-					FinishReason string `json:"finish_reason"`
-					Message      struct {
-						Content   *string
-						ToolCalls []struct{ Function functionCall } `json:"tool_calls"`
-					}
-				}{FinishReason: *finish})
-				result.Choices[0].Message.Content = &content
-				result.Choices[0].Message.ToolCalls = toolCalls
+				result.Choices = []completionChoice{{
+					FinishReason: *finish,
+					Message:      &completionMessage{Content: &content, ToolCalls: toolCalls},
+				}}
 				return result, nil
 			}
 			var chunk struct {

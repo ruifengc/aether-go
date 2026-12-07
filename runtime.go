@@ -288,10 +288,22 @@ func (a *Agent) startTool(r *run, op Operation) {
 	r.view.Pending = append(r.view.Pending, op)
 	a.emit(r, "tool.started", op)
 	tool := a.tools[op.Name]
+	ctx, cancel := context.WithTimeout(r.ctx, a.limits.ToolTimeout)
+	result := make(chan any, 1)
+	// Account for the handler until it exits, even if the run has already
+	// received a timeout result. A late handler never publishes a second result.
 	a.effect(r, func() func() {
-		ctx, cancel := context.WithTimeout(r.ctx, a.limits.ToolTimeout)
-		defer cancel()
 		out := a.callTool(ctx, tool, op)
+		return func() { result <- out }
+	})
+	a.effect(r, func() func() {
+		defer cancel()
+		var out any
+		select {
+		case out = <-result:
+		case <-ctx.Done():
+			out = map[string]any{"error": ctx.Err().Error()}
+		}
 		return func() {
 			if r.view.State.Terminal() {
 				a.emit(r, "tool.late", map[string]any{"operation_id": op.ID, "name": op.Name})

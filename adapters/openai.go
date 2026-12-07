@@ -12,9 +12,12 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,7 +28,7 @@ type OpenAISettings struct {
 	APIKey, BaseURL, Model, Provider, Reasoning string
 	Thinking                                    *bool
 	DisableTools, Stream, OmitStreamUsage       bool
-	MaxTokensField                              string
+	MaxTokensField, RecordPath                  string
 	MaxTokens, MaxOutputTokens                  int
 	Timeout                                     time.Duration
 }
@@ -34,6 +37,7 @@ type OpenAIModel struct {
 	settings OpenAISettings
 	client   *http.Client
 	closed   atomic.Bool
+	recordMu sync.Mutex
 }
 
 var cacheID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -133,7 +137,11 @@ func (m *OpenAIModel) Decide(ctx context.Context, snapshot aether.Snapshot, defs
 	if err != nil {
 		return aether.Decision{}, err
 	}
-	return parseDecision(result)
+	decision, err := parseDecision(result)
+	if err == nil && m.settings.DisableTools && (len(decision.Calls) > 0 || decision.Wait || decision.WaitFor != nil) {
+		return aether.Decision{}, modelError(aether.InvalidResponse, "tools are disabled", decision.Usage)
+	}
+	return decision, err
 }
 
 func (m *OpenAIModel) Summarize(ctx context.Context, previous, fragment string, maxBytes int) (aether.Summary, error) {
@@ -148,7 +156,7 @@ func (m *OpenAIModel) Summarize(ctx context.Context, previous, fragment string, 
 		return aether.Summary{}, err
 	}
 	if len(result.Choices) != 1 || result.Choices[0].FinishReason != "stop" ||
-		result.Choices[0].Message.Content == nil || len(result.Choices[0].Message.ToolCalls) != 0 {
+		result.Choices[0].Message == nil || result.Choices[0].Message.Content == nil || len(result.Choices[0].Message.ToolCalls) != 0 {
 		return aether.Summary{}, modelError(aether.InvalidResponse, "invalid or truncated summary", result.Usage)
 	}
 	return aether.Summary{Content: *result.Choices[0].Message.Content, Usage: result.Usage}, nil
@@ -187,15 +195,23 @@ type functionCall struct {
 	Arguments json.RawMessage
 }
 
+type toolCall struct {
+	Function functionCall
+}
+
+type completionMessage struct {
+	Content   *string
+	ToolCalls []toolCall `json:"tool_calls"`
+}
+
+type completionChoice struct {
+	FinishReason string `json:"finish_reason"`
+	Message      *completionMessage
+}
+
 type completion struct {
-	Choices []struct {
-		FinishReason string `json:"finish_reason"`
-		Message      struct {
-			Content   *string
-			ToolCalls []struct{ Function functionCall } `json:"tool_calls"`
-		}
-	}
-	Usage map[string]any
+	Choices []completionChoice
+	Usage   map[string]any
 }
 
 func parseDecision(response completion) (aether.Decision, error) {
@@ -212,6 +228,9 @@ func parseDecision(response completion) (aether.Decision, error) {
 	}
 	if d.FinishReason == "length" {
 		return d, nil
+	}
+	if choice.Message == nil {
+		return invalid()
 	}
 	if choice.Message.Content != nil {
 		d.Content = *choice.Message.Content
@@ -294,8 +313,19 @@ func parseArgs(raw json.RawMessage) (map[string]any, error) {
 	return parsed, nil
 }
 
-func (m *OpenAIModel) request(ctx context.Context, payload map[string]any) (completion, error) {
-	var result completion
+func (m *OpenAIModel) request(ctx context.Context, payload map[string]any) (result completion, failure error) {
+	if m.settings.RecordPath != "" {
+		started := time.Now()
+		defer func() {
+			var response any = result
+			if failure != nil {
+				response = map[string]any{"error": failure.Error(), "usage": result.Usage}
+			}
+			if err := m.record(payload, response, time.Since(started)); err != nil && failure == nil {
+				failure = modelError(aether.Fatal, "cannot write model request record", result.Usage)
+			}
+		}()
+	}
 	if m.closed.Load() {
 		return result, modelError(aether.Fatal, "model is closed", nil)
 	}
@@ -325,12 +355,34 @@ func (m *OpenAIModel) request(ctx context.Context, payload map[string]any) (comp
 	if m.settings.Stream && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
 		return readStream(res.Body)
 	}
-	d := json.NewDecoder(io.LimitReader(res.Body, 16<<20))
+	limited := &io.LimitedReader{R: res.Body, N: (16 << 20) + 1}
+	d := json.NewDecoder(limited)
 	d.UseNumber()
 	if err := d.Decode(&result); err != nil {
 		return result, modelError(aether.InvalidResponse, "invalid model JSON", nil)
 	}
+	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) || limited.N == 0 {
+		return result, modelError(aether.InvalidResponse, "invalid or oversized model response", result.Usage)
+	}
 	return result, nil
+}
+
+// Traffic recording is opt-in. Requests exclude transport settings and headers.
+func (m *OpenAIModel) record(payload map[string]any, response any, elapsed time.Duration) error {
+	m.recordMu.Lock()
+	defer m.recordMu.Unlock()
+	path := m.settings.RecordPath
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	writeErr := json.NewEncoder(f).Encode(map[string]any{
+		"request": payload, "response": response, "elapsed_s": elapsed.Seconds(),
+	})
+	return errors.Join(writeErr, f.Close())
 }
 
 func modelError(kind aether.ErrorKind, message string, usage map[string]any) *aether.ModelError {

@@ -33,6 +33,7 @@ func (s *Subscription) close() {
 	}
 	s.closed = true
 	delete(s.run.subs, s)
+	s.run = nil
 	close(s.events)
 }
 
