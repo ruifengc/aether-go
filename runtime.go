@@ -90,38 +90,59 @@ func (a *Agent) drive(r *run) {
 	r.view.Phase = "deciding"
 	op, started := id(), time.Now()
 	a.emit(r, "model.started", map[string]any{"operation_id": op, "input_version": view.InputVersion})
-	a.effect(r, func() {
+	a.effect(r, func() func() {
 		ctx, cancel := context.WithTimeout(r.ctx, a.limits.ModelTimeout)
 		defer cancel()
-		decision, err := a.model.Decide(ctx, view, defs)
+		modelTools := cloneDefinitions(defs)
+		decision, err := a.decide(ctx, view, modelTools)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = &ModelError{Message: "model timeout", Kind: Transient, Usage: map[string]any{}}
 		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if r.view.State.Terminal() {
-			a.emit(r, "model.late", map[string]any{"operation_id": op})
-			return
+		return func() {
+			if r.view.State.Terminal() {
+				a.emit(r, "model.late", map[string]any{"operation_id": op})
+				return
+			}
+			r.view.ModelPending, r.view.Phase = false, ""
+			a.modelResult(r, decision, err, view.InputVersion, op, time.Since(started), size, defs)
+			a.drive(r)
 		}
-		r.view.ModelPending, r.view.Phase = false, ""
-		a.modelResult(r, decision, err, view.InputVersion, op, time.Since(started), size, defs)
-		a.drive(r)
 	})
 }
 
-// Call while holding the state lock. Closing waits for all registered work.
-func (a *Agent) effect(r *run, work func()) {
+// Call while holding the state lock. Effects run outside it; applying their
+// result and marking them settled is one ordered transition.
+func (a *Agent) effect(r *run, work func() func()) {
 	a.effects.Add(1)
 	r.activeEffects++
 	go func() {
 		defer a.effects.Done()
-		defer func() {
-			a.mu.Lock()
-			r.activeEffects--
-			a.mu.Unlock()
-		}()
-		work()
+		apply := work()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		r.activeEffects--
+		if apply != nil {
+			apply()
+		}
 	}()
+}
+
+func cloneDefinitions(tools []ToolDefinition) []ToolDefinition {
+	result := make([]ToolDefinition, len(tools))
+	for index, tool := range tools {
+		tool.Parameters = copyMap(tool.Parameters)
+		result[index] = tool
+	}
+	return result
+}
+
+func (a *Agent) decide(ctx context.Context, view Snapshot, defs []ToolDefinition) (decision Decision, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("model panicked")
+		}
+	}()
+	return a.model.Decide(ctx, view, defs)
 }
 
 func (a *Agent) modelResult(r *run, d Decision, err error, version int, op string, elapsed time.Duration, size int, defs []ToolDefinition) {
@@ -267,18 +288,18 @@ func (a *Agent) startTool(r *run, op Operation) {
 	r.view.Pending = append(r.view.Pending, op)
 	a.emit(r, "tool.started", op)
 	tool := a.tools[op.Name]
-	a.effect(r, func() {
+	a.effect(r, func() func() {
 		ctx, cancel := context.WithTimeout(r.ctx, a.limits.ToolTimeout)
 		defer cancel()
 		out := a.callTool(ctx, tool, op)
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if r.view.State.Terminal() {
-			a.emit(r, "tool.late", map[string]any{"operation_id": op.ID, "name": op.Name})
-			return
+		return func() {
+			if r.view.State.Terminal() {
+				a.emit(r, "tool.late", map[string]any{"operation_id": op.ID, "name": op.Name})
+				return
+			}
+			a.admit(r, Message{Source: "tool", Content: out, OperationID: op.ID, Name: op.Name, Arguments: op.Arguments})
+			a.drive(r)
 		}
-		a.admit(r, Message{Source: "tool", Content: out, OperationID: op.ID, Name: op.Name, Arguments: op.Arguments})
-		a.drive(r)
 	})
 }
 
@@ -357,21 +378,21 @@ func (a *Agent) recover(r *run, problem *ModelError, feedback any) {
 	delay = min(30*time.Second, max(delay, problem.RetryAfter))
 	r.view.Phase, r.view.State, r.view.ModelPending = "retrying", Waiting, true
 	a.emit(r, "model.retrying", map[string]any{"category": string(problem.Kind), "reason": problem.Error(), "attempt": r.view.Recoveries, "delay": delay.Seconds()})
-	a.effect(r, func() {
+	a.effect(r, func() func() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-r.ctx.Done():
-			return
+			return nil
 		case <-timer.C:
 		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if r.view.State.Terminal() {
-			return
+		return func() {
+			if r.view.State.Terminal() {
+				return
+			}
+			r.view.ModelPending, r.view.Phase, r.dirty = false, "", true
+			a.drive(r)
 		}
-		r.view.ModelPending, r.view.Phase, r.dirty = false, "", true
-		a.drive(r)
 	})
 }
 

@@ -162,7 +162,12 @@ func New(root string, include ...string) ([]aether.Tool, error) {
 		return available, nil
 	}
 	selected := []aether.Tool{}
+	seen := make(map[string]bool, len(include))
 	for _, name := range include {
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate local tool: %s", name)
+		}
+		seen[name] = true
 		found := false
 		for _, tool := range available {
 			if tool.Name == name {

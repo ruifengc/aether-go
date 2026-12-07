@@ -129,6 +129,13 @@ func (a *Agent) RegisterPrompt(prompt string) error {
 	return nil
 }
 
+// Tools returns a copy of the registered public definitions.
+func (a *Agent) Tools() []ToolDefinition {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.definitions()
+}
+
 func (a *Agent) RegisterTool(tool Tool) error {
 	def, err := normalize(tool.Parameters)
 	if err != nil {
@@ -296,7 +303,7 @@ func (a *Agent) Ask(ctx context.Context, runID, question string) (Decision, erro
 	defer a.effects.Done()
 	defer cancel()
 	defer stop()
-	decision, err := a.model.Decide(callCtx, view, nil)
+	decision, err := a.decide(callCtx, view, nil)
 	if err != nil {
 		return Decision{}, err
 	}

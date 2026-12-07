@@ -46,41 +46,41 @@ func (a *Agent) startCompaction(r *run, view Snapshot, tools []ToolDefinition, b
 	r.view.Phase = "compacting"
 	a.emit(r, "context.compacting", map[string]any{"through": view.Context.Through, "input_version": view.InputVersion})
 	fragmentBudget := r.contextLimit
-	a.effect(r, func() {
+	a.effect(r, func() func() {
 		update, err := a.policy.compact(view, tools, budget, fragmentBudget, func(key summaryKey) (string, error) {
 			return a.summarize(r, view.InputVersion, key)
 		})
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if r.view.State.Terminal() {
-			return
-		}
-		r.view.ModelPending, r.view.Phase = false, ""
-		if err != nil {
-			var modelErr *ModelError
-			if !errors.As(err, &modelErr) {
-				modelErr = &ModelError{Message: err.Error(), Kind: Fatal}
+		return func() {
+			if r.view.State.Terminal() {
+				return
 			}
-			if modelErr.Usage != nil {
-				a.recordUsage(r, modelErr.Usage)
-			}
-			a.recover(r, modelErr, nil)
-		} else {
-			history := &r.view.Context
-			history.Summary, history.Through = update.summary, update.through
-			retained := make([]Message, 0, len(history.Messages))
-			for _, message := range history.Messages {
-				if message.ID > update.through || update.retained[message.ID] {
-					retained = append(retained, message)
+			r.view.ModelPending, r.view.Phase = false, ""
+			if err != nil {
+				var modelErr *ModelError
+				if !errors.As(err, &modelErr) {
+					modelErr = &ModelError{Message: err.Error(), Kind: Fatal}
 				}
+				if modelErr.Usage != nil {
+					a.recordUsage(r, modelErr.Usage)
+				}
+				a.recover(r, modelErr, nil)
+			} else {
+				history := &r.view.Context
+				history.Summary, history.Through = update.summary, update.through
+				retained := make([]Message, 0, len(history.Messages))
+				for _, message := range history.Messages {
+					if message.ID > update.through || update.retained[message.ID] {
+						retained = append(retained, message)
+					}
+				}
+				history.Messages = retained
+				a.conversations[view.ConversationID].sampleTokens = 0
+				clear(r.summaryCache)
+				r.dirty = true
+				a.emit(r, "context.compacted", map[string]any{"through": history.Through, "retained": len(retained)})
 			}
-			history.Messages = retained
-			a.conversations[view.ConversationID].sampleTokens = 0
-			clear(r.summaryCache)
-			r.dirty = true
-			a.emit(r, "context.compacted", map[string]any{"through": history.Through, "retained": len(retained)})
+			a.drive(r)
 		}
-		a.drive(r)
 	})
 }
 
@@ -104,7 +104,7 @@ func (a *Agent) summarize(r *run, version int, key summaryKey) (string, error) {
 	a.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.ctx, a.limits.ModelTimeout)
 	defer cancel()
-	result, err := a.summarizer.Summarize(ctx, key.previous, key.fragment, key.allowance)
+	result, err := a.callSummarizer(ctx, key)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "", &ModelError{Message: "summary timeout", Kind: Transient, Usage: map[string]any{}}
 	}
@@ -124,6 +124,15 @@ func (a *Agent) summarize(r *run, version int, key summaryKey) (string, error) {
 		r.summaryCache[key] = result.Content
 	}
 	return result.Content, nil
+}
+
+func (a *Agent) callSummarizer(ctx context.Context, key summaryKey) (summary Summary, err error) {
+	defer func() {
+		if recover() != nil {
+			err = &ModelError{Message: "summarizer panicked", Kind: Fatal}
+		}
+	}()
+	return a.summarizer.Summarize(ctx, key.previous, key.fragment, key.allowance)
 }
 
 func (p ContextPolicy) compact(view Snapshot, tools []ToolDefinition, budget, fragmentBudget int, summarize func(summaryKey) (string, error)) (compaction, error) {

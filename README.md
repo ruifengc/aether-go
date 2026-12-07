@@ -3,7 +3,7 @@
 An embeddable Go port of [Aether](https://github.com/ruifengc/aether), a message-driven runtime for LLM agents. A run accepts new messages while a model or tool call is in flight. Its state transitions are ordered, and an older model decision cannot publish output or launch tools after a newer input has been accepted.
 
 ```sh
-go get github.com/ruifengc/aether-go@v0.1.0
+go get github.com/ruifengc/aether-go@v0.1.1
 ```
 
 ```go
